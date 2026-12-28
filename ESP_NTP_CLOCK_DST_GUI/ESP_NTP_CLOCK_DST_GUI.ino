@@ -11,7 +11,7 @@
 #include "esp_timer.h"
 
 // Shown at the bottom of every web page. Change it with each release.
-#define FIRMWARE_VERSION "1.2.0"
+#define FIRMWARE_VERSION "1.2.1"
 
 // -----------------------------------------------
 // Hardware Configuration
@@ -173,10 +173,11 @@ String getHTMLHeader(const char* title) {
          ".network:hover,.network.selected{border-color:#3ecf9a;}"
          ".network.selected{background:#14382f;}"
          ".ssid-name{flex:1;}"
-         ".bars{display:flex;align-items:flex-end;gap:2px;height:20px;}"
+         ".bars{display:inline-flex;align-items:flex-end;gap:2px;height:20px;}"
          ".bar{width:4px;border-radius:1px;}"
          ".bar.on{background:#3ecf9a;}"
          ".bar.off{background:#333;}"
+         ".info .bar.off{background:#5b7694;}"
          ".info{background:#1e3a5f;padding:15px;border-radius:5px;margin:10px 0;}"
          ".info p{margin:5px 0;}"
          ".success{color:#3ecf9a;}"
@@ -265,6 +266,21 @@ String cleanNtpServer(String name) {
 // -----------------------------------------------
 // WiFi Scanning
 // -----------------------------------------------
+// Signal strength as 1 to 4 bars. STATUS_SCRIPT uses the same limits.
+String signalBars(int rssi) {
+  int bars = 1;
+  if (rssi > -50) bars = 4;
+  else if (rssi > -60) bars = 3;
+  else if (rssi > -70) bars = 2;
+
+  String html = "<span class='bars'>";
+  for (int b = 1; b <= 4; b++) {
+    html += "<span class='bar " + String(b <= bars ? "on" : "off") + "' style='height:" + String(b * 4 + 4) + "px'></span>";
+  }
+  html += "</span>";
+  return html;
+}
+
 // Uses the results of a background scan, so pages load without waiting for one
 String scanNetworks() {
   String html = "";
@@ -306,25 +322,9 @@ String scanNetworks() {
 
     html += "<form action='/connect' method='post'>";
     for (int i = 0; i < uniqueCount; i++) {
-      int rssi = uniqueRSSI[i];
-      int bars = 1;
-      if (rssi > -50) bars = 4;
-      else if (rssi > -60) bars = 3;
-      else if (rssi > -70) bars = 2;
-
-      String signalBars = "<span class='bars'>";
-      for (int b = 1; b <= 4; b++) {
-        if (b <= bars) {
-          signalBars += "<span class='bar on' style='height:" + String(b * 4 + 4) + "px'></span>";
-        } else {
-          signalBars += "<span class='bar off' style='height:" + String(b * 4 + 4) + "px'></span>";
-        }
-      }
-      signalBars += "</span>";
-
       html += "<div class='network' data-ssid='" + htmlEscape(uniqueSSIDs[i]) + "' onclick='pick(this)'>";
       html += "<span class='ssid-name'>" + htmlEscape(uniqueSSIDs[i]) + "</span>";
-      html += signalBars;
+      html += signalBars(uniqueRSSI[i]);
       html += "</div>";
     }
     html += "<label>Selected Network:</label>";
@@ -488,17 +488,23 @@ const char STATUS_SCRIPT[] = R"rawliteral(<script>
     el('sync').textContent=word;
     el('syncago').textContent=detail;
   }
+  function setBars(count){
+    var bars=el('signal').firstChild.children;
+    for(var i=0;i<bars.length;i++) bars[i].className='bar '+(i<count?'on':'off');
+  }
   function show(d){
     fails=0;
     zone=d.zone; at=Date.now(); base=d.secs;
     if(d.set) tick(); else message('Not set yet');
     setSync(d.ok,d.ok?'Synced':'Not synced',d.ago<0?'No reply from the time server yet':'Last sync '+d.ago+' min ago');
+    setBars(d.rssi>-50?4:d.rssi>-60?3:d.rssi>-70?2:1);
     el('rssi').textContent=d.rssi+' dBm';
   }
   function failed(){
     if(++fails<2) return;
     message('Clock not responding');
     setSync(false,'No connection','Trying again...');
+    setBars(0);
     el('rssi').textContent='Unknown';
   }
   function poll(){
@@ -566,7 +572,8 @@ void handleStatus() {
   html += "<p><strong>Device ID:</strong> " + macSuffix + "</p>";
   html += "<p><strong>WiFi Network:</strong> " + htmlEscape(wifi_ssid) + "</p>";
   html += "<p><strong>IP Address:</strong> " + WiFi.localIP().toString() + "</p>";
-  html += "<p><strong>Signal Strength:</strong> <span id='rssi'>" + String(WiFi.RSSI()) + " dBm</span></p>";
+  int rssi = WiFi.RSSI();
+  html += "<p><strong>Signal Strength:</strong> <span id='signal'>" + signalBars(rssi) + "</span> <span id='rssi'>" + String(rssi) + " dBm</span></p>";
   html += "<p><strong>Timezone:</strong> " + String(timezones[timezone_index].name) + "</p>";
   html += "<p><strong>NTP Server:</strong> " + htmlEscape(ntp_server) + "</p>";
   html += "<p><strong>Brightness:</strong> " + String(display_brightness) + "/7</p>";
