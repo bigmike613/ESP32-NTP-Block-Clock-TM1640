@@ -23,9 +23,11 @@ int display_brightness = 7;  // 0-7, configurable via web GUI
 // -----------------------------------------------
 // AP Mode Configuration
 // -----------------------------------------------
-const char* AP_SSID = "NTP-Clock-Setup";
 const char* AP_PASS = "clocksetup";
 const byte DNS_PORT = 53;
+String macSuffix = "";  // Last 4 chars of MAC address
+String apSSID = "";     // Dynamic AP SSID with MAC suffix
+String mdnsName = "";   // Dynamic mDNS name with MAC suffix
 
 // -----------------------------------------------
 // Timezone definitions
@@ -329,6 +331,7 @@ void handleStatus() {
   html += "<div class='card'>";
   html += "<h2>Status</h2>";
   html += "<div class='info'>";
+  html += "<p><strong>Device ID:</strong> " + macSuffix + "</p>";
   html += "<p><strong>WiFi Network:</strong> " + wifi_ssid + "</p>";
   html += "<p><strong>IP Address:</strong> " + WiFi.localIP().toString() + "</p>";
   html += "<p><strong>Signal Strength:</strong> " + String(WiFi.RSSI()) + " dBm</p>";
@@ -449,7 +452,7 @@ void handleDoReset() {
   html += "<div class='card'>";
   html += "<h2>Settings Cleared</h2>";
   html += "<p>The clock will restart in setup mode.</p>";
-  html += "<p>Connect to WiFi network: <strong>" + String(AP_SSID) + "</strong></p>";
+  html += "<p>Connect to WiFi network: <strong>" + apSSID + "</strong></p>";
   html += "<p>Password: <strong>" + String(AP_PASS) + "</strong></p>";
   html += "</div>";
   html += getHTMLFooter();
@@ -472,6 +475,15 @@ void handleNotFound() {
 // -----------------------------------------------
 // Helper Functions
 // -----------------------------------------------
+void initMacSuffix() {
+  String mac = WiFi.macAddress();
+  mac.replace(":", "");
+  macSuffix = mac.substring(mac.length() - 4);
+  macSuffix.toUpperCase();
+  apSSID = "NTP-Clock-" + macSuffix;
+  mdnsName = "NTP-CLOCK-" + macSuffix;
+}
+
 void applyTimezone() {
   TimezoneInfo& tz = timezones[timezone_index];
   if (tz.dstOffset == tz.stdOffset) {
@@ -516,9 +528,11 @@ void blink_colon(int digit1, int digit2) {
 void startAPMode() {
   Serial.println("Starting AP Mode...");
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.softAP(apSSID.c_str(), AP_PASS);
   delay(100);
 
+  Serial.print("AP SSID: ");
+  Serial.println(apSSID);
   Serial.print("AP IP address: ");
   Serial.println(WiFi.softAPIP());
 
@@ -545,6 +559,7 @@ void startStationMode() {
   Serial.println(wifi_ssid);
 
   WiFi.mode(WIFI_STA);
+  WiFi.setHostname(mdnsName.c_str());  // Set DHCP hostname
   WiFi.begin(wifi_ssid.c_str(), wifi_pass.c_str());
 
   module.setDisplayToString("CON");
@@ -587,8 +602,8 @@ void startStationMode() {
     ArduinoOTA.begin();
 
     // Setup mDNS
-    if (MDNS.begin("ntpclock")) {
-      Serial.println("mDNS responder started: ntpclock.local");
+    if (MDNS.begin(mdnsName.c_str())) {
+      Serial.println("mDNS responder started: " + mdnsName + ".local");
     }
 
     // Setup NTP
@@ -627,6 +642,12 @@ void startStationMode() {
 void setup() {
   Serial.begin(115200);
   delay(100);
+
+  // Initialize MAC suffix for dynamic naming
+  WiFi.mode(WIFI_STA);  // Temporarily set mode to get MAC
+  delay(100);           // Wait for WiFi subsystem to initialize before reading MAC
+  initMacSuffix();
+  Serial.println("Device MAC suffix: " + macSuffix);
 
   // Initialize display
   pinMode(PIN_power, OUTPUT);
