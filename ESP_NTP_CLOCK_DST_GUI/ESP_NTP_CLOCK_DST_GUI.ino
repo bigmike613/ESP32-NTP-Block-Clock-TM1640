@@ -6,9 +6,9 @@
 #include <NetworkUdp.h>
 #include <ArduinoOTA.h>
 #include <TM1640.h>
-#include <WiFiUdp.h>
-#include "NTP.h"
-#include <math.h>
+#include <time.h>
+#include "esp_sntp.h"
+#include "esp_timer.h"
 
 // -----------------------------------------------
 // Hardware Configuration
@@ -17,7 +17,9 @@ const int PIN_DIO = 12;
 const int PIN_CLOCK = 13;
 const int PIN_power = 14;
 const int PIN_STB = 7;
-const uint32_t updateinterval_Msec = 600000;
+const uint32_t updateinterval_Msec = 600000;       // NTP sync every 10 minutes
+const uint32_t SYNC_STALE_SEC = 35 * 60;           // Alarm LED lights after ~3 missed syncs
+const uint32_t SETUP_RETRY_MSEC = 5 * 60 * 1000;   // Idle time in setup mode before retrying saved WiFi
 int display_brightness = 7;  // 0-7, configurable via web GUI
 
 // -----------------------------------------------
@@ -34,29 +36,25 @@ String mdnsName = "";   // Dynamic mDNS name with MAC suffix
 // -----------------------------------------------
 struct TimezoneInfo {
   const char* name;
-  const char* dstAbbrev;
-  const char* stdAbbrev;
-  int dstOffset;  // minutes from UTC
-  int stdOffset;  // minutes from UTC
+  const char* posix;  // POSIX TZ rule, including DST changes
 };
 
+// The index is saved in preferences, so keep the order and add new zones at the end
 TimezoneInfo timezones[] = {
-  {"Eastern",  "EDT", "EST", -240, -300},
-  {"Central",  "CDT", "CST", -300, -360},
-  {"Mountain", "MDT", "MST", -360, -420},
-  {"Pacific",  "PDT", "PST", -420, -480},
-  {"Alaska",   "AKDT", "AKST", -480, -540},
-  {"Hawaii",   "HST", "HST", -600, -600},  // No DST
-  {"Arizona",  "MST", "MST", -420, -420},  // No DST
-  {"UTC",      "UTC", "UTC", 0, 0}
+  {"Eastern",  "EST5EDT,M3.2.0,M11.1.0"},
+  {"Central",  "CST6CDT,M3.2.0,M11.1.0"},
+  {"Mountain", "MST7MDT,M3.2.0,M11.1.0"},
+  {"Pacific",  "PST8PDT,M3.2.0,M11.1.0"},
+  {"Alaska",   "AKST9AKDT,M3.2.0,M11.1.0"},
+  {"Hawaii",   "HST10"},  // No DST
+  {"Arizona",  "MST7"},   // No DST
+  {"UTC",      "UTC0"}
 };
 const int NUM_TIMEZONES = sizeof(timezones) / sizeof(timezones[0]);
 
 // -----------------------------------------------
 // Global Objects
 // -----------------------------------------------
-WiFiUDP wifiUdp;
-NTP ntp(wifiUdp);
 TM1640 module(PIN_DIO, PIN_CLOCK, PIN_STB);
 WebServer server(80);
 DNSServer dnsServer;
@@ -67,16 +65,18 @@ Preferences preferences;
 // -----------------------------------------------
 String wifi_ssid = "";
 String wifi_pass = "";
-String ntp_server = "pool.ntp.org";
+const char* DEFAULT_NTP_SERVER = "pool.ntp.org";
+String ntp_server = DEFAULT_NTP_SERVER;
+char sntp_server_buf[64];             // SNTP keeps a pointer to the name, so it needs a fixed buffer
+volatile uint32_t last_sync_sec = 0;  // Uptime in seconds at the last good sync, 0 = none yet
 int timezone_index = 0;  // Default to Eastern
 bool wifi_connected = false;
 bool ap_mode = true;
 bool config_saved = false;
+bool has_saved_wifi = false;  // WiFi details were loaded from preferences at boot
 
 unsigned long lastExecutedMillis_1 = 0;
-unsigned long lastExecutedMillis_2 = 0;
-unsigned long lastExecutedMillis_3 = 0;
-bool last_update = false;
+unsigned long lastSetupActivity = 0;
 int digits[] = {0, 0, 0, 0};
 bool blink_on = true;
 
@@ -137,6 +137,43 @@ String getHTMLFooter() {
   return "</div></body></html>";
 }
 
+// Escape text placed in HTML, so quotes etc. in names and passwords survive
+String htmlEscape(const String& text) {
+  String out;
+  out.reserve(text.length() + 16);
+  for (unsigned int i = 0; i < text.length(); i++) {
+    char c = text[i];
+    switch (c) {
+      case '&':  out += "&amp;"; break;
+      case '<':  out += "&lt;"; break;
+      case '>':  out += "&gt;"; break;
+      case '"':  out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      default:   out += c;
+    }
+  }
+  return out;
+}
+
+// -----------------------------------------------
+// Input Checks
+// -----------------------------------------------
+bool isValidTimezone(int index) {
+  return index >= 0 && index < NUM_TIMEZONES;
+}
+
+// Keeps the current timezone if the submitted one is not in the list
+void setTimezoneFromForm() {
+  int index = server.arg("timezone").toInt();
+  if (isValidTimezone(index)) timezone_index = index;
+}
+
+String cleanNtpServer(String name) {
+  name.trim();
+  if (name.length() == 0 || name.length() >= sizeof(sntp_server_buf)) return DEFAULT_NTP_SERVER;
+  return name;
+}
+
 // -----------------------------------------------
 // WiFi Scanning
 // -----------------------------------------------
@@ -192,8 +229,8 @@ String scanNetworks() {
       }
       signalBars += "</span>";
 
-      html += "<div class='network' onclick=\"document.getElementById('ssid').value='" + uniqueSSIDs[i] + "'\">";
-      html += "<span class='ssid-name'>" + uniqueSSIDs[i] + "</span>";
+      html += "<div class='network' data-ssid='" + htmlEscape(uniqueSSIDs[i]) + "' onclick=\"document.getElementById('ssid').value=this.dataset.ssid\">";
+      html += "<span class='ssid-name'>" + htmlEscape(uniqueSSIDs[i]) + "</span>";
       html += signalBars;
       html += "</div>";
     }
@@ -212,6 +249,7 @@ String scanNetworks() {
 // Web Handlers - AP Mode
 // -----------------------------------------------
 void handleRoot() {
+  lastSetupActivity = millis();
   if (ap_mode) {
     String html = getHTMLHeader("NTP Clock Setup");
     html += "<h1>NTP Clock Setup</h1>";
@@ -231,6 +269,7 @@ void handleScan() {
 }
 
 void handleConnect() {
+  lastSetupActivity = millis();
   if (server.hasArg("ssid") && server.hasArg("password")) {
     wifi_ssid = server.arg("ssid");
     wifi_pass = server.arg("password");
@@ -239,15 +278,15 @@ void handleConnect() {
     html += "<h1>NTP Clock Setup</h1>";
     html += "<div class='card'>";
     html += "<h2>WiFi Selected</h2>";
-    html += "<p>Network: <strong>" + wifi_ssid + "</strong></p>";
+    html += "<p>Network: <strong>" + htmlEscape(wifi_ssid) + "</strong></p>";
     html += "<p>Now configure your timezone and NTP server.</p>";
     html += "</div>";
 
     html += "<div class='card'>";
     html += "<h2>Timezone & NTP</h2>";
     html += "<form action='/save' method='post'>";
-    html += "<input type='hidden' name='ssid' value='" + wifi_ssid + "'>";
-    html += "<input type='hidden' name='password' value='" + wifi_pass + "'>";
+    html += "<input type='hidden' name='ssid' value='" + htmlEscape(wifi_ssid) + "'>";
+    html += "<input type='hidden' name='password' value='" + htmlEscape(wifi_pass) + "'>";
 
     html += "<label>Timezone:</label>";
     html += "<select name='timezone'>";
@@ -280,8 +319,8 @@ void handleSave() {
 
     wifi_ssid = server.arg("ssid");
     wifi_pass = server.arg("password");
-    timezone_index = server.arg("timezone").toInt();
-    ntp_server = server.arg("ntpserver");
+    setTimezoneFromForm();
+    ntp_server = cleanNtpServer(server.arg("ntpserver"));
     if (server.hasArg("brightness")) {
       display_brightness = server.arg("brightness").toInt();
       display_brightness = constrain(display_brightness, 0, 7);
@@ -303,9 +342,9 @@ void handleSave() {
     html += "<div class='card'>";
     html += "<h2 class='success'>Configuration Saved!</h2>";
     html += "<div class='info'>";
-    html += "<p><strong>WiFi:</strong> " + wifi_ssid + "</p>";
+    html += "<p><strong>WiFi:</strong> " + htmlEscape(wifi_ssid) + "</p>";
     html += "<p><strong>Timezone:</strong> " + String(timezones[timezone_index].name) + "</p>";
-    html += "<p><strong>NTP Server:</strong> " + ntp_server + "</p>";
+    html += "<p><strong>NTP Server:</strong> " + htmlEscape(ntp_server) + "</p>";
     html += "</div>";
     html += "<p>The clock will now restart and connect to your WiFi network.</p>";
     html += "<p>Once connected, you can access this configuration page at the clock's IP address.</p>";
@@ -332,16 +371,25 @@ void handleStatus() {
   html += "<h2>Status</h2>";
   html += "<div class='info'>";
   html += "<p><strong>Device ID:</strong> " + macSuffix + "</p>";
-  html += "<p><strong>WiFi Network:</strong> " + wifi_ssid + "</p>";
+  html += "<p><strong>WiFi Network:</strong> " + htmlEscape(wifi_ssid) + "</p>";
   html += "<p><strong>IP Address:</strong> " + WiFi.localIP().toString() + "</p>";
   html += "<p><strong>Signal Strength:</strong> " + String(WiFi.RSSI()) + " dBm</p>";
   html += "<p><strong>Timezone:</strong> " + String(timezones[timezone_index].name) + "</p>";
-  html += "<p><strong>NTP Server:</strong> " + ntp_server + "</p>";
+  html += "<p><strong>NTP Server:</strong> " + htmlEscape(ntp_server) + "</p>";
   html += "<p><strong>Brightness:</strong> " + String(display_brightness) + "/7</p>";
-  html += "<p><strong>Current Time:</strong> " + String(ntp.hours()) + ":" +
-          (ntp.minutes() < 10 ? "0" : "") + String(ntp.minutes()) + ":" +
-          (ntp.seconds() < 10 ? "0" : "") + String(ntp.seconds()) + "</p>";
-  html += "<p><strong>NTP Sync:</strong> " + String(last_update ? "<span class='success'>OK</span>" : "<span class='error'>Failed</span>") + "</p>";
+  struct tm now;
+  char timeText[32] = "Not set yet";
+  if (getClockTime(now)) strftime(timeText, sizeof(timeText), "%H:%M:%S %Z", &now);
+  html += "<p><strong>Current Time:</strong> " + String(timeText) + "</p>";
+
+  String syncText = syncIsFresh() ? "<span class='success'>OK</span>" : "<span class='error'>Failed</span>";
+  uint32_t syncedAt = last_sync_sec;
+  if (syncedAt == 0) {
+    syncText += " (no reply yet)";
+  } else {
+    syncText += " (last sync " + String((uptimeSeconds() - syncedAt) / 60) + " min ago)";
+  }
+  html += "<p><strong>NTP Sync:</strong> " + syncText + "</p>";
   html += "</div>";
   html += "</div>";
 
@@ -372,7 +420,7 @@ void handleSettings() {
   html += "</select>";
 
   html += "<label>NTP Server:</label>";
-  html += "<input type='text' name='ntpserver' value='" + ntp_server + "'>";
+  html += "<input type='text' name='ntpserver' value='" + htmlEscape(ntp_server) + "'>";
 
   html += "<label>Display Brightness: <span id='brightval'>" + String(display_brightness) + "</span></label>";
   html += "<input type='range' name='brightness' min='0' max='7' value='" + String(display_brightness) + "' oninput=\"document.getElementById('brightval').textContent=this.value\" style='width:100%'>";
@@ -388,8 +436,8 @@ void handleSettings() {
 
 void handleUpdateSettings() {
   if (server.hasArg("timezone") && server.hasArg("ntpserver")) {
-    timezone_index = server.arg("timezone").toInt();
-    ntp_server = server.arg("ntpserver");
+    setTimezoneFromForm();
+    ntp_server = cleanNtpServer(server.arg("ntpserver"));
     if (server.hasArg("brightness")) {
       display_brightness = server.arg("brightness").toInt();
       display_brightness = constrain(display_brightness, 0, 7);
@@ -402,10 +450,7 @@ void handleUpdateSettings() {
     preferences.end();
 
     // Apply new timezone and force NTP resync
-    applyTimezone();
-    ntp.stop();
-    ntp.begin();
-    last_update = ntp.update();
+    startTimeSync();
 
     // Apply new brightness
     module.setupDisplay(true, display_brightness);
@@ -415,7 +460,7 @@ void handleUpdateSettings() {
     html += "<div class='card'>";
     html += "<h2 class='success'>Settings Updated!</h2>";
     html += "<p>Timezone: " + String(timezones[timezone_index].name) + "</p>";
-    html += "<p>NTP Server: " + ntp_server + "</p>";
+    html += "<p>NTP Server: " + htmlEscape(ntp_server) + "</p>";
     html += "<p>Brightness: " + String(display_brightness) + "/7</p>";
     html += "<a href='/'><button>Back to Status</button></a>";
     html += "</div>";
@@ -484,33 +529,36 @@ void initMacSuffix() {
   mdnsName = "NTP-CLOCK-" + macSuffix;
 }
 
-void applyTimezone() {
-  TimezoneInfo& tz = timezones[timezone_index];
-  if (tz.dstOffset == tz.stdOffset) {
-    // No DST
-    ntp.ruleDST(tz.dstAbbrev, Second, Sun, Mar, 2, tz.dstOffset);
-    ntp.ruleSTD(tz.stdAbbrev, First, Sun, Nov, 2, tz.stdOffset);
-  } else {
-    // Has DST
-    ntp.ruleDST(tz.dstAbbrev, Second, Sun, Mar, 2, tz.dstOffset);
-    ntp.ruleSTD(tz.stdAbbrev, First, Sun, Nov, 2, tz.stdOffset);
-  }
+uint32_t uptimeSeconds() {
+  return (uint32_t)(esp_timer_get_time() / 1000000);
 }
 
-bool ntpUpdateReturnSuccess() {
-  unsigned long currentMillis = millis();
-  if (currentMillis - lastExecutedMillis_2 >= updateinterval_Msec) {
-    lastExecutedMillis_2 = currentMillis;
-    last_update = ntp.update();
-    return last_update;
-  } else {
-    if (currentMillis - lastExecutedMillis_3 >= 30000 && !last_update) {
-      lastExecutedMillis_3 = currentMillis;
-      last_update = ntp.update();
-      return last_update;
-    }
-    return last_update;
-  }
+// Called by the system each time an NTP reply has set the clock
+void onTimeSync(struct timeval* tv) {
+  last_sync_sec = uptimeSeconds();
+}
+
+// Start (or restart) background NTP sync with the current server and timezone
+void startTimeSync() {
+  esp_sntp_stop();  // Must be stopped before its server name buffer changes
+  strlcpy(sntp_server_buf, ntp_server.c_str(), sizeof(sntp_server_buf));
+  last_sync_sec = 0;  // Alarm LED stays lit until this server replies
+  sntp_set_time_sync_notification_cb(onTimeSync);
+  sntp_set_sync_interval(updateinterval_Msec);
+  configTzTime(timezones[timezone_index].posix, sntp_server_buf);
+}
+
+// True if the time was confirmed by the NTP server recently
+bool syncIsFresh() {
+  uint32_t syncedAt = last_sync_sec;  // Read before the uptime, a sync may arrive in between
+  return syncedAt != 0 && uptimeSeconds() - syncedAt <= SYNC_STALE_SEC;
+}
+
+// Local time; returns false if the clock has never been set
+bool getClockTime(struct tm& local) {
+  time_t now = time(nullptr);
+  localtime_r(&now, &local);
+  return now > 1704067200;  // 1 Jan 2024
 }
 
 void blink_colon(int digit1, int digit2) {
@@ -550,6 +598,7 @@ void startAPMode() {
   Serial.println("HTTP server started in AP mode");
 
   ap_mode = true;
+  lastSetupActivity = millis();
   module.setDisplayToString("CON");
 }
 
@@ -607,10 +656,7 @@ void startStationMode() {
     }
 
     // Setup NTP
-    applyTimezone();
-    ntp.updateInterval(10);
-    ntp.begin();
-    last_update = ntp.update();
+    startTimeSync();
 
     // Setup web server for station mode
     server.on("/", HTTP_GET, handleStatus);
@@ -663,9 +709,10 @@ void setup() {
   wifi_ssid = preferences.getString("ssid", "");
   wifi_pass = preferences.getString("pass", "");
   timezone_index = preferences.getInt("tz", 0);  // Default to Eastern
-  ntp_server = preferences.getString("ntp", "pool.ntp.org");
-  display_brightness = preferences.getInt("bright", 7);  // Default to max
+  ntp_server = cleanNtpServer(preferences.getString("ntp", DEFAULT_NTP_SERVER));
+  display_brightness = constrain(preferences.getInt("bright", 7), 0, 7);  // Default to max
   preferences.end();
+  if (!isValidTimezone(timezone_index)) timezone_index = 0;
 
   Serial.println("Loaded settings:");
   Serial.println("SSID: " + wifi_ssid);
@@ -673,7 +720,8 @@ void setup() {
   Serial.println("NTP: " + ntp_server);
 
   // Decide mode based on saved credentials
-  if (wifi_ssid.length() > 0) {
+  has_saved_wifi = wifi_ssid.length() > 0;
+  if (has_saved_wifi) {
     startStationMode();
   } else {
     startAPMode();
@@ -687,6 +735,11 @@ void loop() {
   if (ap_mode) {
     dnsServer.processNextRequest();
     server.handleClient();
+    // If WiFi is already configured, the router may just have been down: retry it
+    if (has_saved_wifi && millis() - lastSetupActivity >= SETUP_RETRY_MSEC) {
+      Serial.println("Setup idle, restarting to retry saved WiFi...");
+      ESP.restart();
+    }
     return;
   }
 
@@ -703,7 +756,9 @@ void loop() {
   }
 
   // Update time display
-  int hour24 = ntp.hours();
+  struct tm now;
+  bool timeIsSet = getClockTime(now);
+  int hour24 = now.tm_hour;
   int hour12 = hour24 % 12;
   if (hour12 == 0) hour12 = 12;
   bool isPM = (hour24 >= 12);
@@ -716,15 +771,15 @@ void loop() {
     digits[1] = hour12 - 10;
   }
 
-  digits[2] = floor(ntp.minutes() / 10);
-  digits[3] = ntp.minutes() % 10;
+  digits[2] = now.tm_min / 10;
+  digits[3] = now.tm_min % 10;
 
   unsigned long currentMillis = millis();
   if (currentMillis - lastExecutedMillis_1 >= 500) {
     lastExecutedMillis_1 = currentMillis;
 
-    if (!ntpUpdateReturnSuccess()) {
-      Serial.println("Failed to obtain time.");
+    // Alarm LED (0x04) is lit while the time is not confirmed by NTP
+    if (!syncIsFresh()) {
       if (isPM) {
         module.setSegments(0, 4);
         module.setSegments(6, 5);
@@ -740,6 +795,12 @@ void loop() {
         module.setSegments(2, 4);
         module.setSegments(0, 5);
       }
+    }
+
+    if (!timeIsSet) {
+      // Never synced: show dashes instead of a wrong time
+      for (int i = 0; i < 4; i++) module.setSegments(0x40, i);
+      return;
     }
 
     if (digits[0] == 0) {
