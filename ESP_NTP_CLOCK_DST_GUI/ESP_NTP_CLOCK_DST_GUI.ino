@@ -10,6 +10,9 @@
 #include "esp_sntp.h"
 #include "esp_timer.h"
 
+// Shown at the bottom of every web page. Change it with each release.
+#define FIRMWARE_VERSION "1.0.0"
+
 // -----------------------------------------------
 // Hardware Configuration
 // -----------------------------------------------
@@ -170,7 +173,8 @@ String getHTMLHeader(const char* title) {
 }
 
 String getHTMLFooter() {
-  return "</div></body></html>";
+  return "<p style='text-align:center;color:#888;font-size:13px'>Version " FIRMWARE_VERSION "</p>"
+         "</div></body></html>";
 }
 
 // Escape text placed in HTML, so quotes etc. in names and passwords survive
@@ -757,6 +761,7 @@ void setup() {
   WiFi.mode(WIFI_STA);  // Temporarily set mode to get MAC
   delay(100);           // Wait for WiFi subsystem to initialize before reading MAC
   initMacSuffix();
+  Serial.println("Firmware version: " FIRMWARE_VERSION);
   Serial.println("Device MAC suffix: " + macSuffix);
 
   // Initialize display
