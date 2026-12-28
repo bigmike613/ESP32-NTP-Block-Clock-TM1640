@@ -11,7 +11,7 @@
 #include "esp_timer.h"
 
 // Shown at the bottom of every web page. Change it with each release.
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.1.0"
 
 // -----------------------------------------------
 // Hardware Configuration
@@ -410,6 +410,72 @@ void handleSave() {
 // -----------------------------------------------
 // Web Handlers - Station Mode
 // -----------------------------------------------
+// Keeps the status page current. It shows the clock's own time, counting the
+// seconds between updates, and says so if the clock stops answering.
+const char STATUS_SCRIPT[] = R"rawliteral(<script>
+(function(){
+  var base=null, at=0, zone='', fails=0, busy=false, timer=null;
+  function el(id){return document.getElementById(id);}
+  function two(n){return (n<10?'0':'')+n;}
+  function tick(){
+    if(base===null) return;
+    var t=Math.floor(base+(Date.now()-at)/1000)%86400;
+    el('time').textContent=two(Math.floor(t/3600))+':'+two(Math.floor(t/60)%60)+':'+two(t%60)+' '+zone;
+  }
+  function setSync(ok,word,detail){
+    el('sync').className=ok?'success':'error';
+    el('sync').textContent=word;
+    el('syncago').textContent=detail;
+  }
+  function show(d){
+    fails=0;
+    zone=d.zone; at=Date.now(); base=d.set?d.secs:null;
+    if(d.set) tick(); else el('time').textContent='Not set yet';
+    setSync(d.ok,d.ok?'OK':'Failed',d.ago<0?'(no reply yet)':'(last sync '+d.ago+' min ago)');
+    el('rssi').textContent=d.rssi+' dBm';
+  }
+  function failed(){
+    if(++fails<2) return;
+    base=null;
+    el('time').textContent='Clock not responding';
+    setSync(false,'Unknown','');
+    el('rssi').textContent='Unknown';
+  }
+  function poll(){
+    clearTimeout(timer);
+    if(busy||document.hidden) return;
+    busy=true;
+    var ctl=new AbortController(), limit=setTimeout(function(){ctl.abort();},4000);
+    fetch('/status.json',{cache:'no-store',signal:ctl.signal})
+      .then(function(r){if(!r.ok) throw 0; return r.json();})
+      .then(show).catch(failed)
+      .then(function(){clearTimeout(limit); busy=false; timer=setTimeout(poll,fails?3000:10000);});
+  }
+  document.addEventListener('visibilitychange',poll);
+  setInterval(tick,1000);
+  poll();
+})();
+</script>)rawliteral";
+
+// Live values for the status page
+void handleStatusJson() {
+  struct tm now;
+  bool timeIsSet = getClockTime(now);
+  char zone[8];
+  strftime(zone, sizeof(zone), "%Z", &now);
+  uint32_t syncedAt = last_sync_sec;
+  long ago = syncedAt == 0 ? -1 : (long)((uptimeSeconds() - syncedAt) / 60);
+
+  char json[128];
+  snprintf(json, sizeof(json),
+           "{\"set\":%s,\"secs\":%d,\"zone\":\"%s\",\"ok\":%s,\"ago\":%ld,\"rssi\":%d}",
+           timeIsSet ? "true" : "false",
+           now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec, zone,
+           syncIsFresh() ? "true" : "false", ago, (int)WiFi.RSSI());
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
+}
+
 void handleStatus() {
   String html = getHTMLHeader("NTP Clock Status");
   html += "<h1>NTP Clock</h1>";
@@ -420,21 +486,21 @@ void handleStatus() {
   html += "<p><strong>Device ID:</strong> " + macSuffix + "</p>";
   html += "<p><strong>WiFi Network:</strong> " + htmlEscape(wifi_ssid) + "</p>";
   html += "<p><strong>IP Address:</strong> " + WiFi.localIP().toString() + "</p>";
-  html += "<p><strong>Signal Strength:</strong> " + String(WiFi.RSSI()) + " dBm</p>";
+  html += "<p><strong>Signal Strength:</strong> <span id='rssi'>" + String(WiFi.RSSI()) + " dBm</span></p>";
   html += "<p><strong>Timezone:</strong> " + String(timezones[timezone_index].name) + "</p>";
   html += "<p><strong>NTP Server:</strong> " + htmlEscape(ntp_server) + "</p>";
   html += "<p><strong>Brightness:</strong> " + String(display_brightness) + "/7</p>";
   struct tm now;
   char timeText[32] = "Not set yet";
   if (getClockTime(now)) strftime(timeText, sizeof(timeText), "%H:%M:%S %Z", &now);
-  html += "<p><strong>Current Time:</strong> " + String(timeText) + "</p>";
+  html += "<p><strong>Current Time:</strong> <span id='time'>" + String(timeText) + "</span></p>";
 
-  String syncText = syncIsFresh() ? "<span class='success'>OK</span>" : "<span class='error'>Failed</span>";
+  String syncText = syncIsFresh() ? "<span id='sync' class='success'>OK</span>" : "<span id='sync' class='error'>Failed</span>";
   uint32_t syncedAt = last_sync_sec;
   if (syncedAt == 0) {
-    syncText += " (no reply yet)";
+    syncText += " <span id='syncago'>(no reply yet)</span>";
   } else {
-    syncText += " (last sync " + String((uptimeSeconds() - syncedAt) / 60) + " min ago)";
+    syncText += " <span id='syncago'>(last sync " + String((uptimeSeconds() - syncedAt) / 60) + " min ago)</span>";
   }
   html += "<p><strong>NTP Sync:</strong> " + syncText + "</p>";
   html += "</div>";
@@ -449,6 +515,7 @@ void handleStatus() {
   html += "<a href='/settings'><button>Change Settings</button></a>";
   html += "<a href='/reset'><button class='btn-danger'>Reset & Reconfigure</button></a>";
   html += "</div>";
+  html += STATUS_SCRIPT;
 
   html += getHTMLFooter();
   sendHTML(200, html);
@@ -724,6 +791,7 @@ void startStationMode() {
     // Setup web server for station mode
     server.on("/", HTTP_GET, handleStatus);
     server.on("/", HTTP_OPTIONS, handleOptions);
+    server.on("/status.json", HTTP_GET, handleStatusJson);
     server.on("/settings", HTTP_GET, handleSettings);
     server.on("/settings", HTTP_OPTIONS, handleOptions);
     server.on("/updatesettings", HTTP_POST, handleUpdateSettings);
