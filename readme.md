@@ -54,6 +54,7 @@ After connecting, access at:
 
 ## Web Interface Pages
 - **Status (/)** - WiFi info, current time, NTP sync status
+- **Identify Clock** (button on the status page) - shows the last 4 characters of the MAC address on the display for 10 seconds; B and D appear as lowercase b and d
 - **Settings (/settings)** - Change timezone, NTP server, brightness
 - **Reset (/reset)** - Factory reset to AP mode
 

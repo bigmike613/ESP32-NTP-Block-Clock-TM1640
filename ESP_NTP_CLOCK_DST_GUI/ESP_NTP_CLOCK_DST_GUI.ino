@@ -19,6 +19,7 @@ const int PIN_power = 14;
 const int PIN_STB = 7;
 const uint32_t updateinterval_Msec = 600000;       // NTP sync every 10 minutes
 const uint32_t SYNC_STALE_SEC = 35 * 60;           // Alarm LED lights after ~3 missed syncs
+const uint32_t IDENTIFY_MSEC = 10000;              // How long Identify shows the device ID
 const uint32_t SETUP_RETRY_MSEC = 5 * 60 * 1000;   // Idle time in setup mode before retrying saved WiFi
 int display_brightness = 7;  // 0-7, configurable via web GUI
 
@@ -56,7 +57,39 @@ const int NUM_TIMEZONES = sizeof(timezones) / sizeof(timezones[0]);
 // Global Objects
 // -----------------------------------------------
 TM1640 module(PIN_DIO, PIN_CLOCK, PIN_STB);
-WebServer server(80);
+
+// Browsers often open a spare connection and send nothing on it. The stock server
+// waits up to 5 seconds for it while real requests queue up, so drop it sooner.
+class ClockWebServer : public WebServer {
+public:
+  using WebServer::WebServer;
+
+  void beginFast() {
+    begin();
+    _server.setNoDelay(true);  // Send small packets right away
+  }
+
+  void handleClient() override {
+    if (_currentClient.connected() && !_currentClient.available()) {
+      if (!idle) {
+        idle = true;
+        idleSince = millis();
+      } else if (millis() - idleSince >= IDLE_CLIENT_MSEC && _server.hasClient()) {
+        _currentClient.stop();  // Someone else is waiting
+      }
+    } else {
+      idle = false;
+    }
+    WebServer::handleClient();
+  }
+
+private:
+  static const uint32_t IDLE_CLIENT_MSEC = 200;
+  bool idle = false;
+  unsigned long idleSince = 0;
+};
+
+ClockWebServer server(80);
 DNSServer dnsServer;
 Preferences preferences;
 
@@ -77,6 +110,8 @@ bool has_saved_wifi = false;  // WiFi details were loaded from preferences at bo
 
 unsigned long lastExecutedMillis_1 = 0;
 unsigned long lastSetupActivity = 0;
+bool identifying = false;  // Showing the device ID instead of the time
+unsigned long identifyStart = 0;
 int digits[] = {0, 0, 0, 0};
 bool blink_on = true;
 
@@ -105,6 +140,7 @@ String getHTMLHeader(const char* title) {
   return "<!DOCTYPE html><html><head>"
          "<meta charset='UTF-8'>"
          "<meta name='viewport' content='width=device-width, initial-scale=1, user-scalable=yes'>"
+         "<link rel='icon' href='data:,'>"  // Stops the browser requesting an icon
          "<title>" + String(title) + "</title>"
          "<style>"
          "body{font-family:Arial,sans-serif;margin:0;padding:20px;background:#1a1a2e;color:#eee;}"
@@ -177,10 +213,15 @@ String cleanNtpServer(String name) {
 // -----------------------------------------------
 // WiFi Scanning
 // -----------------------------------------------
+// Uses the results of a background scan, so pages load without waiting for one
 String scanNetworks() {
   String html = "";
-  int n = WiFi.scanNetworks();
-  if (n == 0) {
+  int n = WiFi.scanComplete();
+  if (n < 0) {
+    if (n == WIFI_SCAN_FAILED) WiFi.scanNetworks(true);  // None running, start one
+    html += "<p>Scanning for networks...</p>";
+    html += "<script>setTimeout(function(){location.replace('/')},1500)</script>";
+  } else if (n == 0) {
     html += "<p>No networks found. <a href='/scan'>Scan again</a></p>";
   } else {
     // Collect unique SSIDs with best signal strength
@@ -240,8 +281,8 @@ String scanNetworks() {
     html += "<input type='password' name='password' placeholder='WiFi Password'>";
     html += "<input type='submit' value='Connect to WiFi'>";
     html += "</form>";
+    html += "<p><a href='/scan'>Scan again</a></p>";
   }
-  WiFi.scanDelete();
   return html;
 }
 
@@ -265,7 +306,9 @@ void handleRoot() {
 }
 
 void handleScan() {
-  handleRoot();
+  if (WiFi.scanComplete() != WIFI_SCAN_RUNNING) WiFi.scanNetworks(true);
+  server.sendHeader("Location", "/");
+  server.send(302);
 }
 
 void handleConnect() {
@@ -395,12 +438,27 @@ void handleStatus() {
 
   html += "<div class='card'>";
   html += "<h2>Settings</h2>";
+  html += "<button class='btn-secondary' onclick=\"var b=this;fetch('/identify',{method:'POST'})"
+          ".then(function(r){b.textContent=r.ok?'Clock is showing " + macSuffix + "':'Failed, try again'})"
+          ".catch(function(){b.textContent='Failed, try again'})"
+          ".then(function(){setTimeout(function(){b.textContent='Identify Clock'}," + String(IDENTIFY_MSEC) + ")})\">Identify Clock</button>";
   html += "<a href='/settings'><button>Change Settings</button></a>";
   html += "<a href='/reset'><button class='btn-danger'>Reset & Reconfigure</button></a>";
   html += "</div>";
 
   html += getHTMLFooter();
   sendHTML(200, html);
+}
+
+// Show the last 4 characters of the MAC address on the display for a few seconds
+void handleIdentify() {
+  identifying = true;
+  identifyStart = millis();
+  // Draw as hex digits: the text font shows B as 8 and D as 0
+  for (int i = 0; i < 4; i++) {
+    module.setDisplayDigit(strtol(macSuffix.substring(i, i + 1).c_str(), nullptr, 16), i, false);
+  }
+  server.send(200, "text/plain", macSuffix);
 }
 
 void handleSettings() {
@@ -594,7 +652,8 @@ void startAPMode() {
   server.on("/save", HTTP_POST, handleSave);
   server.onNotFound(handleNotFound);
 
-  server.begin();
+  server.beginFast();
+  WiFi.scanNetworks(true);  // Have the network list ready for the setup page
   Serial.println("HTTP server started in AP mode");
 
   ap_mode = true;
@@ -665,13 +724,14 @@ void startStationMode() {
     server.on("/settings", HTTP_OPTIONS, handleOptions);
     server.on("/updatesettings", HTTP_POST, handleUpdateSettings);
     server.on("/updatesettings", HTTP_OPTIONS, handleOptions);
+    server.on("/identify", HTTP_POST, handleIdentify);
     server.on("/reset", HTTP_GET, handleReset);
     server.on("/reset", HTTP_OPTIONS, handleOptions);
     server.on("/doreset", HTTP_POST, handleDoReset);
     server.on("/doreset", HTTP_OPTIONS, handleOptions);
     server.onNotFound(handleNotFound);
 
-    server.begin();
+    server.beginFast();
     Serial.println("HTTP server started in Station mode");
 
     module.clearDisplay();
@@ -688,6 +748,10 @@ void startStationMode() {
 void setup() {
   Serial.begin(115200);
   delay(100);
+
+  // WiFi power saving delays every web request. Turn it off before WiFi first starts:
+  // the ESP32 core (3.3.5) applies the previous value if this is called later.
+  WiFi.setSleep(false);
 
   // Initialize MAC suffix for dynamic naming
   WiFi.mode(WIFI_STA);  // Temporarily set mode to get MAC
@@ -795,6 +859,11 @@ void loop() {
         module.setSegments(2, 4);
         module.setSegments(0, 5);
       }
+    }
+
+    if (identifying) {
+      if (currentMillis - identifyStart < IDENTIFY_MSEC) return;  // Leave the device ID up
+      identifying = false;
     }
 
     if (!timeIsSet) {
