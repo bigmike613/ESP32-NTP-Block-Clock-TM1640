@@ -11,7 +11,7 @@
 #include "esp_timer.h"
 
 // Shown at the bottom of every web page. Change it with each release.
-#define FIRMWARE_VERSION "1.1.0"
+#define FIRMWARE_VERSION "1.2.0"
 
 // -----------------------------------------------
 // Hardware Configuration
@@ -148,29 +148,77 @@ String getHTMLHeader(const char* title) {
          "<style>"
          "body{font-family:Arial,sans-serif;margin:0;padding:20px;background:#1a1a2e;color:#eee;}"
          ".container{max-width:400px;margin:0 auto;}"
-         "h1{color:#0f9;text-align:center;}"
-         "h2{color:#0cf;border-bottom:1px solid #333;padding-bottom:10px;}"
+         "h1{color:#eee;text-align:center;}"
+         "h2{color:#3ecf9a;border-bottom:1px solid #333;padding-bottom:10px;}"
          ".card{background:#16213e;border-radius:10px;padding:20px;margin:15px 0;box-shadow:0 4px 6px rgba(0,0,0,0.3);}"
          "label{display:block;margin:10px 0 5px;color:#aaa;}"
-         "input[type=text],input[type=password],select{width:100%;padding:12px;margin:5px 0 15px;border:1px solid #333;border-radius:5px;background:#0d1b2a;color:#fff;box-sizing:border-box;}"
-         "input[type=submit],button{width:100%;padding:14px;background:#0f9;color:#000;border:none;border-radius:5px;cursor:pointer;font-size:16px;font-weight:bold;margin:10px 0;}"
-         "input[type=submit]:hover,button:hover{background:#0da;}"
-         ".btn-secondary{background:#0cf;}"
-         ".btn-danger{background:#f55;color:#fff;}"
+         "input[type=text],input[type=password],select{width:100%;padding:12px;margin:5px 0 15px;border:1px solid #333;border-radius:5px;background:#0d1b2a;color:#fff;box-sizing:border-box;font-size:16px;}"
+         "input[type=submit],button{width:100%;padding:14px;background:#3ecf9a;color:#06231a;border:1px solid #3ecf9a;border-radius:5px;cursor:pointer;font-size:16px;font-weight:bold;margin:10px 0;}"
+         "input[type=submit]:hover,button:hover{background:#5fdcae;}"
+         "button.btn-secondary{background:transparent;color:#3ecf9a;}"
+         "button.btn-secondary:hover{background:#1e3a5f;}"
+         "input[type=submit].btn-danger{background:#d64545;border-color:#d64545;color:#fff;}"
+         "input[type=submit].btn-danger:hover{background:#e25c5c;}"
+         "input[type=range]{width:100%;accent-color:#3ecf9a;}"
+         ".clock{text-align:center;}"
+         ".time{font-size:56px;font-weight:bold;line-height:1.1;font-variant-numeric:tabular-nums;}"
+         ".time.msg{font-size:26px;}"
+         ".zone{color:#aaa;font-size:18px;margin:4px 0 14px;min-height:21px;}"
+         ".badge{display:inline-block;padding:4px 12px;border:1px solid;border-radius:20px;font-size:14px;font-weight:bold;}"
+         ".note{color:#aaa;font-size:14px;margin:6px 0;}"
+         ".check{display:flex;align-items:center;gap:8px;margin:0 0 15px;}"
+         ".reset{text-align:center;font-size:14px;}"
+         ".reset a{color:#e88;}"
          ".network{padding:12px;margin:8px 0;background:#0d1b2a;border-radius:5px;cursor:pointer;border:1px solid #333;display:flex;justify-content:space-between;align-items:center;}"
-         ".network:hover{border-color:#0f9;}"
+         ".network:hover,.network.selected{border-color:#3ecf9a;}"
+         ".network.selected{background:#14382f;}"
          ".ssid-name{flex:1;}"
          ".bars{display:flex;align-items:flex-end;gap:2px;height:20px;}"
          ".bar{width:4px;border-radius:1px;}"
-         ".bar.on{background:#0f9;}"
+         ".bar.on{background:#3ecf9a;}"
          ".bar.off{background:#333;}"
          ".info{background:#1e3a5f;padding:15px;border-radius:5px;margin:10px 0;}"
          ".info p{margin:5px 0;}"
-         ".success{color:#0f9;}"
-         ".error{color:#f55;}"
-         "a{color:#0cf;}"
+         ".success{color:#3ecf9a;}"
+         ".error{color:#ff7070;}"
+         "a{color:#3ecf9a;}"
          "</style></head><body><div class='container'>";
 }
+
+// Setup page: choosing a network and showing the password
+const char WIFI_SCRIPT[] = R"rawliteral(<script>
+function mark(row){
+  document.querySelectorAll('.network').forEach(function(n){n.classList.toggle('selected',n===row);});
+}
+function pick(row){
+  mark(row);
+  document.getElementById('ssid').value=row.dataset.ssid;
+  document.getElementById('password').focus();
+}
+function showPassword(on){
+  document.getElementById('password').type=on?'text':'password';
+}
+</script>)rawliteral";
+
+// Setup page: choose the timezone matching this phone or computer, using its
+// winter and summer UTC offsets. UTC is left out because privacy modes report it.
+const char TIMEZONE_SCRIPT[] = R"rawliteral(<script>
+(function(){
+  var zones={'300,240':'Eastern','360,300':'Central','420,360':'Mountain','480,420':'Pacific',
+             '540,480':'Alaska','600,600':'Hawaii','420,420':'Arizona'};
+  var year=new Date().getFullYear();
+  var name=zones[new Date(year,0,1).getTimezoneOffset()+','+new Date(year,6,1).getTimezoneOffset()];
+  var list=document.getElementById('timezone'), note=document.getElementById('tznote');
+  for(var i=0;i<list.options.length;i++){
+    if(list.options[i].text===name){
+      list.selectedIndex=i;
+      note.textContent='Chosen to match this device. Change it if the clock is somewhere else.';
+      return;
+    }
+  }
+  note.textContent='Could not match this device\u2019s timezone. Please choose one.';
+})();
+</script>)rawliteral";
 
 String getHTMLFooter() {
   return "<p style='text-align:center;color:#888;font-size:13px'>Version " FIRMWARE_VERSION "</p>"
@@ -274,18 +322,20 @@ String scanNetworks() {
       }
       signalBars += "</span>";
 
-      html += "<div class='network' data-ssid='" + htmlEscape(uniqueSSIDs[i]) + "' onclick=\"document.getElementById('ssid').value=this.dataset.ssid\">";
+      html += "<div class='network' data-ssid='" + htmlEscape(uniqueSSIDs[i]) + "' onclick='pick(this)'>";
       html += "<span class='ssid-name'>" + htmlEscape(uniqueSSIDs[i]) + "</span>";
       html += signalBars;
       html += "</div>";
     }
     html += "<label>Selected Network:</label>";
-    html += "<input type='text' id='ssid' name='ssid' placeholder='Click a network above or type SSID'>";
+    html += "<input type='text' id='ssid' name='ssid' placeholder='Tap a network above or type its name' autocapitalize='off' autocorrect='off' oninput='mark(null)'>";
     html += "<label>Password:</label>";
-    html += "<input type='password' name='password' placeholder='WiFi Password'>";
+    html += "<input type='password' id='password' name='password' placeholder='WiFi Password' autocapitalize='off' autocorrect='off'>";
+    html += "<label class='check'><input type='checkbox' onclick='showPassword(this.checked)'>Show password</label>";
     html += "<input type='submit' value='Connect to WiFi'>";
     html += "</form>";
     html += "<p><a href='/scan'>Scan again</a></p>";
+    html += WIFI_SCRIPT;
   }
   return html;
 }
@@ -336,18 +386,20 @@ void handleConnect() {
     html += "<input type='hidden' name='password' value='" + htmlEscape(wifi_pass) + "'>";
 
     html += "<label>Timezone:</label>";
-    html += "<select name='timezone'>";
+    html += "<select id='timezone' name='timezone'>";
     for (int i = 0; i < NUM_TIMEZONES; i++) {
-      String selected = (i == 0) ? " selected" : "";
+      String selected = (i == timezone_index) ? " selected" : "";
       html += "<option value='" + String(i) + "'" + selected + ">" + String(timezones[i].name) + "</option>";
     }
     html += "</select>";
+    html += "<p class='note' id='tznote'></p>";
+    html += TIMEZONE_SCRIPT;
 
     html += "<label>NTP Server:</label>";
     html += "<input type='text' name='ntpserver' value='pool.ntp.org' placeholder='NTP Server'>";
 
     html += "<label>Display Brightness: <span id='brightval'>7</span></label>";
-    html += "<input type='range' name='brightness' min='0' max='7' value='7' oninput=\"document.getElementById('brightval').textContent=this.value\" style='width:100%'>";
+    html += "<input type='range' name='brightness' min='0' max='7' value='7' oninput=\"document.getElementById('brightval').textContent=this.value\">";
 
     html += "<input type='submit' value='Save & Connect'>";
     html += "</form>";
@@ -420,25 +472,33 @@ const char STATUS_SCRIPT[] = R"rawliteral(<script>
   function tick(){
     if(base===null) return;
     var t=Math.floor(base+(Date.now()-at)/1000)%86400;
-    el('time').textContent=two(Math.floor(t/3600))+':'+two(Math.floor(t/60)%60)+':'+two(t%60)+' '+zone;
+    var h=Math.floor(t/3600);
+    el('time').className='time';
+    el('time').textContent=(h%12||12)+':'+two(Math.floor(t/60)%60)+':'+two(t%60);
+    el('zone').textContent=(h<12?'AM ':'PM ')+zone;
+  }
+  function message(text){
+    base=null;
+    el('time').className='time msg';
+    el('time').textContent=text;
+    el('zone').textContent='';
   }
   function setSync(ok,word,detail){
-    el('sync').className=ok?'success':'error';
+    el('sync').className='badge '+(ok?'success':'error');
     el('sync').textContent=word;
     el('syncago').textContent=detail;
   }
   function show(d){
     fails=0;
-    zone=d.zone; at=Date.now(); base=d.set?d.secs:null;
-    if(d.set) tick(); else el('time').textContent='Not set yet';
-    setSync(d.ok,d.ok?'OK':'Failed',d.ago<0?'(no reply yet)':'(last sync '+d.ago+' min ago)');
+    zone=d.zone; at=Date.now(); base=d.secs;
+    if(d.set) tick(); else message('Not set yet');
+    setSync(d.ok,d.ok?'Synced':'Not synced',d.ago<0?'No reply from the time server yet':'Last sync '+d.ago+' min ago');
     el('rssi').textContent=d.rssi+' dBm';
   }
   function failed(){
     if(++fails<2) return;
-    base=null;
-    el('time').textContent='Clock not responding';
-    setSync(false,'Unknown','');
+    message('Clock not responding');
+    setSync(false,'No connection','Trying again...');
     el('rssi').textContent='Unknown';
   }
   function poll(){
@@ -480,6 +540,26 @@ void handleStatus() {
   String html = getHTMLHeader("NTP Clock Status");
   html += "<h1>NTP Clock</h1>";
 
+  // Current time, in the same 12-hour format as the display
+  struct tm now;
+  bool timeIsSet = getClockTime(now);
+  char timeText[16] = "Not set yet";
+  char zoneText[16] = "";
+  if (timeIsSet) {
+    int hour12 = now.tm_hour % 12 == 0 ? 12 : now.tm_hour % 12;
+    snprintf(timeText, sizeof(timeText), "%d:%02d:%02d", hour12, now.tm_min, now.tm_sec);
+    strftime(zoneText, sizeof(zoneText), "%p %Z", &now);
+  }
+  uint32_t syncedAt = last_sync_sec;
+  String syncAgo = syncedAt == 0 ? "No reply from the time server yet" : "Last sync " + String((uptimeSeconds() - syncedAt) / 60) + " min ago";
+
+  html += "<div class='card clock'>";
+  html += "<div id='time' class='time" + String(timeIsSet ? "" : " msg") + "'>" + String(timeText) + "</div>";
+  html += "<div id='zone' class='zone'>" + String(zoneText) + "</div>";
+  html += syncIsFresh() ? "<span id='sync' class='badge success'>Synced</span>" : "<span id='sync' class='badge error'>Not synced</span>";
+  html += "<p id='syncago' class='note'>" + syncAgo + "</p>";
+  html += "</div>";
+
   html += "<div class='card'>";
   html += "<h2>Status</h2>";
   html += "<div class='info'>";
@@ -490,30 +570,17 @@ void handleStatus() {
   html += "<p><strong>Timezone:</strong> " + String(timezones[timezone_index].name) + "</p>";
   html += "<p><strong>NTP Server:</strong> " + htmlEscape(ntp_server) + "</p>";
   html += "<p><strong>Brightness:</strong> " + String(display_brightness) + "/7</p>";
-  struct tm now;
-  char timeText[32] = "Not set yet";
-  if (getClockTime(now)) strftime(timeText, sizeof(timeText), "%H:%M:%S %Z", &now);
-  html += "<p><strong>Current Time:</strong> <span id='time'>" + String(timeText) + "</span></p>";
-
-  String syncText = syncIsFresh() ? "<span id='sync' class='success'>OK</span>" : "<span id='sync' class='error'>Failed</span>";
-  uint32_t syncedAt = last_sync_sec;
-  if (syncedAt == 0) {
-    syncText += " <span id='syncago'>(no reply yet)</span>";
-  } else {
-    syncText += " <span id='syncago'>(last sync " + String((uptimeSeconds() - syncedAt) / 60) + " min ago)</span>";
-  }
-  html += "<p><strong>NTP Sync:</strong> " + syncText + "</p>";
   html += "</div>";
   html += "</div>";
 
   html += "<div class='card'>";
   html += "<h2>Settings</h2>";
+  html += "<a href='/settings'><button>Change Settings</button></a>";
   html += "<button class='btn-secondary' onclick=\"var b=this;fetch('/identify',{method:'POST'})"
           ".then(function(r){b.textContent=r.ok?'Clock is showing " + macSuffix + "':'Failed, try again'})"
           ".catch(function(){b.textContent='Failed, try again'})"
           ".then(function(){setTimeout(function(){b.textContent='Identify Clock'}," + String(IDENTIFY_MSEC) + ")})\">Identify Clock</button>";
-  html += "<a href='/settings'><button>Change Settings</button></a>";
-  html += "<a href='/reset'><button class='btn-danger'>Reset & Reconfigure</button></a>";
+  html += "<p class='reset'><a href='/reset'>Reset &amp; Reconfigure</a></p>";
   html += "</div>";
   html += STATUS_SCRIPT;
 
@@ -552,7 +619,7 @@ void handleSettings() {
   html += "<input type='text' name='ntpserver' value='" + htmlEscape(ntp_server) + "'>";
 
   html += "<label>Display Brightness: <span id='brightval'>" + String(display_brightness) + "</span></label>";
-  html += "<input type='range' name='brightness' min='0' max='7' value='" + String(display_brightness) + "' oninput=\"document.getElementById('brightval').textContent=this.value\" style='width:100%'>";
+  html += "<input type='range' name='brightness' min='0' max='7' value='" + String(display_brightness) + "' oninput=\"document.getElementById('brightval').textContent=this.value\">";
 
   html += "<input type='submit' value='Save Settings'>";
   html += "</form>";

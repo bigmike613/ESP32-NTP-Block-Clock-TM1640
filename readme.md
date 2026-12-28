@@ -44,7 +44,7 @@ Open `ESP_NTP_CLOCK_DST_GUI/ESP_NTP_CLOCK_DST_GUI.ino` and upload it to the ESP3
 - Connect to Wi-Fi network: **NTP-Clock-XXXX** (password: `clocksetup`)
 - Captive portal opens automatically, or navigate to `http://192.168.4.1`
 - Select your Wi-Fi network from the scanner
-- Choose timezone, NTP server (default: `pool.ntp.org`), and brightness (0-7)
+- Check the timezone (matched to your phone or computer when possible), NTP server (default: `pool.ntp.org`), and brightness (0-7)
 - Save and restart
 
 ### 3. Access Web Interface
